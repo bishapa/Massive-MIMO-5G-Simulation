@@ -1,0 +1,213 @@
+% =========================================================================
+% Massive MIMO Simulation: Pilot Contamination & Channel Estimation
+% Aligned with 3GPP TR 38.901 UMa and ITU-R M.2412
+% =========================================================================
+
+clear; clc; close all;
+
+%% 1. System parameters
+% -------------------------------------------------------------------------
+M = 64;                 % num of BS antennas (3.B)
+K = 8;                  % num of users per cell (3.B)
+L = 3;                  % num of cells (1 home + 2 interfering)
+tau_p = K;              % pilot sequence length (minimal orthogonal length)
+
+fc = 2;                 % carrier frequency in GHz (3.B)
+B = 20e6;               % bandwidth in Hz (3.B)
+NoiseFigure_BS = 5;     % noise figure in dB (3.C)
+NoiseFigure_UE = 9;     % UE noise figure
+ThermalNoise_dBm = -174 + 10*log10(B); 
+
+NoisePower_BS = 10^((ThermalNoise_dBm + NoiseFigure_BS - 30)/10);
+NoisePower_UE = 10^((ThermalNoise_dBm + NoiseFigure_UE - 30)/10);
+
+% Note: Downlink Power is now dynamic inside the loop (Symmetric Link)
+
+CellRadius = 500;       % cell radius in meters (3.B)
+MinDist = 35;           % minimum distance from BS
+
+% Simulation Settings
+SNR_dB_Range = -10:2:20; % range of average received uplink SNRs
+NumRealizations = 500;   % iterations per SNR point
+
+% Pre-allocate arrays for results
+SumRate_Perfect = zeros(length(SNR_dB_Range), 1);
+SumRate_LS      = zeros(length(SNR_dB_Range), 1);
+SumRate_MMSE    = zeros(length(SNR_dB_Range), 1);
+
+BER_Perfect     = zeros(length(SNR_dB_Range), 1);
+BER_LS          = zeros(length(SNR_dB_Range), 1);
+BER_MMSE        = zeros(length(SNR_dB_Range), 1);
+
+fprintf('Starting Simulation...\n');
+
+%% 2. GEOMETRY & LARGE-SCALE FADING SETUP
+% -------------------------------------------------------------------------
+% we generate average large-scale fading coefficients (Beta) once
+% to represent a static geometry snapshot.
+
+% -- Home Cell Users (Cell 0) --
+d0 = sqrt(rand(K,1)*(CellRadius^2 - MinDist^2) + MinDist^2); 
+PL_dB_0 = 28.0 + 22*log10(d0) + 20*log10(fc); % 3GPP UMa pathloss
+Shadowing_0 = randn(K,1)*6; 
+Beta_0 = 10.^(-(PL_dB_0 + Shadowing_0)/10); 
+
+% -- Neighbor Cell Users (Interference Source) --
+d_int = sqrt(rand(K,L-1)*(CellRadius^2) + (2*CellRadius)^2); 
+PL_dB_int = 28.0 + 22*log10(d_int) + 20*log10(fc);
+Shadowing_int = randn(K,L-1)*6;
+Beta_int = 10.^(-(PL_dB_int + Shadowing_int)/10); 
+
+% Diagonal Matrices for MMSE
+D0 = diag(Beta_0);
+D_int_sum = zeros(K,K);
+for l = 1:(L-1)
+    D_int_sum = D_int_sum + diag(Beta_int(:,l));
+end
+
+% Calculate average pathloss to normalize Transmit Power
+Avg_Beta = mean(Beta_0);
+
+%% 3. SIMULATION LOOP (SNR SWEEP)
+% -------------------------------------------------------------------------
+for s_idx = 1:length(SNR_dB_Range)
+    SNR_dB = SNR_dB_Range(s_idx);
+    
+    % Scale Uplink Transmit Power (P_ul) to match Target SNR
+    P_ul = NoisePower_BS * 10^(SNR_dB/10) / Avg_Beta;
+    
+    % --- SYMMETRIC LINK ASSUMPTION ---
+    % We set P_dl = P_ul. This ensures that as we sweep the X-axis (SNR),
+    % the Downlink SNR also improves, revealing the "Waterfall" curve
+    % for Perfect CSI.
+    P_dl = P_ul; 
+    
+    rate_perf = 0; rate_ls = 0; rate_mmse = 0;
+    ber_perf = 0; ber_ls = 0; ber_mmse = 0;
+    
+    for iter = 1:NumRealizations
+        
+        % --- A. Channel Generation ---
+        % H0: Home Channel
+        G0 = (randn(M,K) + 1i*randn(M,K))/sqrt(2); 
+        H0 = G0 * sqrt(D0);
+        
+        % H_int: Interference Channels
+        H_int_total = zeros(M,K);
+        for l = 1:(L-1)
+           G_int = (randn(M,K) + 1i*randn(M,K))/sqrt(2);
+           H_l = G_int * sqrt(diag(Beta_int(:,l)));
+           H_int_total = H_int_total + H_l;
+        end
+        
+        % Noise
+        N = (randn(M,K) + 1i*randn(M,K)) * sqrt(NoisePower_BS/2);
+        
+        % --- B. Pilot Transmission & Estimation ---
+        % Y_pilot includes H0 (Signal), H_int (Contamination), N (Noise)
+        Y_pilot = sqrt(tau_p * P_ul) * (H0 + H_int_total) + N;
+        
+        % 1. Perfect CSI
+        H_Perfect = H0; 
+        
+        % 2. LS Estimation
+        H_LS = Y_pilot / (sqrt(tau_p * P_ul)); 
+        
+        % 3. MMSE Estimation
+        % Regularization factor accounts for SNR and Contamination
+        InvTerm = inv(D0 + D_int_sum + (NoisePower_BS/(tau_p*P_ul))*eye(K));
+        H_MMSE = H_LS * (D0 * InvTerm)';
+        
+        % --- C. Downlink Precoding ---
+        % ZF Precoding: W = H * inv(H'H)
+        W_Perf = H_Perfect * inv(H_Perfect' * H_Perfect);
+        W_LS   = H_LS * inv(H_LS' * H_LS);
+        W_MMSE = H_MMSE * inv(H_MMSE' * H_MMSE);
+        
+        % Normalize Precoders (Power Constraint: Trace(WW') = K)
+        % This effectively sets sum(Power_k) = K (unitless normalization)
+        W_Perf = W_Perf ./ sqrt(trace(W_Perf*W_Perf')/K);
+        W_LS   = W_LS   ./ sqrt(trace(W_LS*W_LS')/K);
+        W_MMSE = W_MMSE ./ sqrt(trace(W_MMSE*W_MMSE')/K);
+        
+        % --- D. SINR Calculation ---
+        % Scale signal by P_dl (Downlink Power)
+        [sinr_p, ~]    = calculate_sinr(H0, W_Perf, NoisePower_UE, P_dl, K);
+        [sinr_ls, ~]   = calculate_sinr(H0, W_LS, NoisePower_UE, P_dl, K);
+        [sinr_mmse, ~] = calculate_sinr(H0, W_MMSE, NoisePower_UE, P_dl, K);
+        
+        % --- E. Metrics ---
+        rate_perf = rate_perf + sum(log2(1 + sinr_p));
+        rate_ls   = rate_ls   + sum(log2(1 + sinr_ls));
+        rate_mmse = rate_mmse + sum(log2(1 + sinr_mmse));
+        
+        % QPSK BER Approximation
+        ber_perf = ber_perf + mean(0.5 * erfc(sqrt(sinr_p/2)));
+        ber_ls   = ber_ls   + mean(0.5 * erfc(sqrt(sinr_ls/2)));
+        ber_mmse = ber_mmse + mean(0.5 * erfc(sqrt(sinr_mmse/2)));
+    end
+    
+    % Averages
+    SumRate_Perfect(s_idx) = rate_perf / NumRealizations;
+    SumRate_LS(s_idx)      = rate_ls / NumRealizations;
+    SumRate_MMSE(s_idx)    = rate_mmse / NumRealizations;
+    
+    BER_Perfect(s_idx)     = ber_perf / NumRealizations;
+    BER_LS(s_idx)          = ber_ls / NumRealizations;
+    BER_MMSE(s_idx)        = ber_mmse / NumRealizations;
+    
+    fprintf('SNR: %d dB | Rate MMSE: %.2f | BER MMSE: %.4e\n', ...
+        SNR_dB, SumRate_MMSE(s_idx), BER_MMSE(s_idx));
+end
+
+%% 4. PLOTTING THE RESULTS
+% -------------------------------------------------------------------------
+figure;
+semilogy(SNR_dB_Range, BER_Perfect, 'b-o', 'LineWidth', 2); hold on;
+semilogy(SNR_dB_Range, BER_LS, 'r-^', 'LineWidth', 2);
+semilogy(SNR_dB_Range, BER_MMSE, 'g-s', 'LineWidth', 2);
+grid on;
+ax = gca;
+ax.XMinorGrid = 'off';
+ax.YMinorGrid = 'off';
+xlabel('Average Uplink SNR (dB)');
+ylabel('Bit Error Rate (BER)');
+legend('Perfect CSI', 'LS Estimation', 'MMSE Estimation');
+title('Figure 5.1: BER Performance vs. SNR');
+ylim([1e-5 1]);
+
+figure;
+plot(SNR_dB_Range, SumRate_Perfect, 'b-o', 'LineWidth', 2); hold on;
+plot(SNR_dB_Range, SumRate_LS, 'r-^', 'LineWidth', 2);
+plot(SNR_dB_Range, SumRate_MMSE, 'g-s', 'LineWidth', 2);
+grid on;
+xlabel('Average Uplink SNR (dB)');
+ylabel('Sum Rate Capacity (bits/s/Hz)');
+legend('Perfect CSI', 'LS Estimation', 'MMSE Estimation');
+title('Figure 5.2: Sum Rate Capacity vs. SNR');
+
+%% HELPER FUNCTIONS
+function [sinr_vals, interference] = calculate_sinr(H_true, W, noise_p, P_dl, K)
+    % Calculate Downlink SINR for all K users
+    
+    % Power scaling: Total P_dl is divided among K users
+    % since W is normalized to trace K, each column has expected norm 1.
+    % We apply P_dl/K as the power scaling factor for Energy.
+    PowerScale = P_dl / K;
+    
+    sinr_vals = zeros(K,1);
+    interference = zeros(K,1);
+    
+    % Effective Channel (Signal arriving at users)
+    H_eff = H_true' * W; 
+    
+    for k = 1:K
+        % desired signal power
+        S = PowerScale * abs(H_eff(k,k))^2;
+        
+        % intra-cell interference power
+        I = PowerScale * sum(abs(H_eff(k, [1:k-1, k+1:K])).^2);
+        
+        sinr_vals(k) = S / (I + noise_p);
+    end
+end
